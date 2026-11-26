@@ -267,10 +267,39 @@ function parseDeclaration(line) {
     // Parse: name [= value] or name[size] or name[] = {...} or name[M][N] = {...}
     //   or name(args) — constructor call (e.g., "s1(\"hello\")" or "p1(3, 4)")
     // Capture multiple array dimensions: name[2][3]
-    let nameMatch = v.match(/^(\w+)\s*((?:\[[^\]]*\])*)\s*(=.*)?$/);
-    // Also match constructor-call syntax: name(args)
-    if (!nameMatch) {
-      nameMatch = v.match(/^(\w+)\s*\([^)]*\)$/);
+    //
+    // PARAMETER PACKS FIRST. A variadic parameter is written `Type... name`
+    // (`Args... rest`) or with an ellipsis between the ref/pointer and the name
+    // (`const Args &... rest`). None of the name regexes below tolerate the
+    // `...`, so the whole pack parameter was silently dropped (never registered
+    // -> never visualized). Detect it here and pull out the trailing identifier
+    // as the pack name. genCaptures SKIPS packs (a parameter pack is only legal
+    // as `name...`, never the bare `name`, so a normal `__opt_cap__(name, name)`
+    // capture would be ill-formed C++ and break compilation). Registering it with
+    // isPack=true at least records the parameter; the NAMED leading params still
+    // render normally.
+    let isPack = false;
+    let nameMatch = null;
+    // Discriminator: a parameter PACK has the ellipsis immediately before the
+    // parameter NAME (e.g. `const Args &... rest`, `Args... rest`). A pack
+    // EXPANSION inside an initializer (`int x = f(y...);`) has the ellipsis
+    // TERMINAL (at the very end), so requiring a trailing identifier after the
+    // `...` keeps us from mistaking an initializer for a pack.
+    const packParamM = v.match(/\.\.\.\s*([A-Za-z_]\w*)\s*$/);
+    if (packParamM) {
+      isPack = true;
+      nameMatch = { 1: packParamM[1] };
+    } else if (v.includes('...')) {
+      // `...` present but not in the pack-param slot (e.g. an initializer that
+      // references a pack). Not a pack parameter — fall through to normal
+      // parsing so the real local (x, in `int x = f(y...);`) is handled.
+      nameMatch = v.match(/^(\w+)\s*((?:\[[^\]]*\])*)\s*(=.*)?$/);
+    } else {
+      nameMatch = v.match(/^(\w+)\s*((?:\[[^\]]*\])*)\s*(=.*)?$/);
+      // Also match constructor-call syntax: name(args)
+      if (!nameMatch) {
+        nameMatch = v.match(/^(\w+)\s*\([^)]*\)$/);
+      }
     }
     // Also match brace-initializer syntax: name{...} (C++11 list-init, e.g.
     // `list<size_t> x{1,2,3}` or `list<list<size_t>> y{x}`). Without this path
@@ -331,6 +360,15 @@ function parseDeclaration(line) {
 
     // Clean up baseType (remove trailing * or &)
     let cleanType = baseType.replace(/[*&]/g, '').trim();
+    // Strip a leading 'const'/'constexpr' qualifier so downstream EXACT-type
+    // lookups match. genCaptures decides how to render a variable by comparing
+    // info.type against member-set membership (templateTypeParams.has,
+    // KNOWN_SIMPLE_TYPES.has, structDefs.has); without this a `const`-qualified
+    // type ('const T', 'const int') mismatches every set and falls through to
+    // the "unknown class — skip" branch. So EVERY const-qualified local/param
+    // (const double EPSILON, const T &v, const int &x, ...) was silently not
+    // captured -> the param/variable never rendered in the frame.
+    cleanType = cleanType.replace(/^(?:const|constexpr)\s+/, '');
 
     result.push({
       type: cleanType,
@@ -341,6 +379,7 @@ function parseDeclaration(line) {
       isPointer: isPointer,
       isReference: isReference,
       isRefOrPtrParam: isRefOrPtrParam || undefined,
+      isPack: isPack || undefined,
       isStatic: isStatic,
       init: init || null,
     });
@@ -605,6 +644,16 @@ function genCaptures(knownVars, heapPointers, deletedPointers, structDefs, exclu
   let captures = [];
   for (let [name, info] of knownVars) {
     if (excludeVars && excludeVars.has(name)) continue;
+    if (info && info.isPack) {
+      // Parameter PACK (`const Args &... rest`, `T... vals`). A parameter pack
+      // can ONLY be used as `name...` (a pack expansion) — the bare identifier
+      // `name` is not a valid expression. Emitting a normal
+      // `__opt_cap__(name, name)` capture would therefore be ill-formed C++ and
+      // break the whole program's compilation in clang-repl. Skip it: the named
+      // leading parameters of the call still render (Change A), and per-element
+      // pack expansion is a separate, larger feature.
+      continue;
+    }
     if (deletedPointers.has(name)) {
       // Deleted pointer: show actual dangling address (NOT 0x0).
       // delete/delete[] does NOT null the pointer — it still holds the old
@@ -1547,6 +1596,24 @@ function instrumentCode(sourceCode) {
             knownVars.set(g.name, g);
             scopeStack[scopeStack.length-1].vars.add(g.name);
           }
+        }
+        // One-line function body (e.g. `T f(const T &v) { return v; }`): the
+        // scope pushed above and this `continue` mean the same-line closing `}`
+        // is NEVER handled, so its params would stay in the GLOBAL knownVars and
+        // leak into the NEXT function's per-statement captures ("use of
+        // undeclared identifier" -> clang-repl rejects the whole program). This
+        // leak was latent (masked by the const-qualifier capture bug, which
+        // skipped exactly these params) but became a hard compile error once
+        // const params are captured. Close the scope here, mirroring the
+        // one-line member-function handler above.
+        if (stripped.includes('}') && stripped.lastIndexOf('}') > stripped.indexOf('{')) {
+          let closed = scopeStack.pop();
+          for (let vv of closed.vars) {
+            knownVars.delete(vv); heapPointers.delete(vv); deletedPointers.delete(vv);
+          }
+          inFunctionBody = false;
+          funcNameStack.pop();
+          currentFunc = funcNameStack[funcNameStack.length - 1];
         }
         continue;
       }
