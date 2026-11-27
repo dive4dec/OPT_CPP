@@ -165,6 +165,89 @@ function rewriteStdPrint(code) {
   return out;
 }
 
+// ── assert() visualization: rewrite `assert(expr);` in user code ──
+// A FAILED <cassert> assert() calls abort(), which kills the whole xeus-cpp
+// WASM kernel. The trace is only written to /tmp/opt_trace.json by
+// __opt_finalize__() (run AFTER main() returns), so a failed assert previously
+// produced ZERO steps + "Compilation error (WASM aborted)" → nothing
+// visualized. To match Python Tutor (which runs native g++ and synthesizes a
+// fault step), we rewrite each `assert(expr)` to `__opt_assert__((expr), L)`
+// (L = the 1-based source line). __opt_assert__ (see opt_trace.h) does NOT
+// abort on failure: it records the failure line and longjmps back to the
+// worker's setjmp wrapper around main(), so finalize runs normally and appends
+// a final error step with the preserved trace up to the assert.
+//
+// IN-PLACE: the replacement is written onto the same line (no newline added),
+// so the line count is unchanged and the v2 tree-sitter line-remap and legacy
+// instrumenter's line numbers stay correct. String/char/comment aware so an
+// `assert` inside a string or comment is untouched. No-op when there is no
+// assert(...) in code.
+function rewriteAsserts(code) {
+  if (!code || !/\bassert\s*\(/.test(code)) return code;
+  const n = code.length;
+  let out = '';
+  let i = 0;
+  let inStr = false, inChr = false, inLCM = false, inBCM = false;
+
+  // Given index p pointing at '(', return the index of the matching ')'
+  // (string/char/comment aware) — same technique as rewriteStdPrint.
+  function matchClose(p) {
+    let depth = 0, q = p, s = false, ch = false, lc = false, bc = false;
+    for (; q < n; q++) {
+      const d = code[q], e = code[q + 1];
+      if (lc) { if (d === '\n') lc = false; continue; }
+      if (bc) { if (d === '*' && e === '/') { bc = false; q++; } continue; }
+      if (s) { if (d === '\\') { q++; continue; } if (d === '"') s = false; continue; }
+      if (ch) { if (d === '\\') { q++; continue; } if (d === "'") ch = false; continue; }
+      if (d === '"') { s = true; continue; }
+      if (d === "'") { ch = true; continue; }
+      if (d === '/' && e === '/') { lc = true; q++; continue; }
+      if (d === '/' && e === '*') { bc = true; q++; continue; }
+      if (d === '(') depth++;
+      else if (d === ')') { depth--; if (depth === 0) break; }
+    }
+    return q;
+  }
+
+  while (i < n) {
+    const c = code[i], c2 = code[i + 1];
+    if (inLCM) { out += c; if (c === '\n') inLCM = false; i++; continue; }
+    if (inBCM) { out += c; if (c === '*' && c2 === '/') { out += '/'; inBCM = false; i += 2; continue; } i++; continue; }
+    if (inStr) { out += c; if (c === '\\') { out += (c2 || ''); i += 2; continue; } if (c === '"') inStr = false; i++; continue; }
+    if (inChr) { out += c; if (c === '\\') { out += (c2 || ''); i += 2; continue; } if (c === "'") inChr = false; i++; continue; }
+    if (c === '"') { inStr = true; out += c; i++; continue; }
+    if (c === "'") { inChr = true; out += c; i++; continue; }
+    if (c === '/' && c2 === '/') { inLCM = true; out += c; i++; continue; }
+    if (c === '/' && c2 === '*') { inBCM = true; out += c; i++; continue; }
+
+    // a bare `assert` word starting here (not part of a longer identifier,
+    // not a member call like obj.assert, not qualified like ::assert)
+    if (c === 'a' && code.startsWith('assert', i)) {
+      const prev = i > 0 ? code[i - 1] : '';
+      const next = code[i + 6] || '';
+      const wordOk = !/[A-Za-z0-9_]/.test(prev) && !/[A-Za-z0-9_]/.test(next);
+      const notMember = prev !== '.';
+      if (wordOk && notMember) {
+        let k = i + 6;                       // past "assert"
+        while (k < n && /[ \t\r\n]/.test(code[k])) k++;
+        if (code[k] === '(') {
+          const close = matchClose(k);
+          const inner = code.slice(k + 1, close).trim();
+          // 1-based source line of this assert (for the error step line no.)
+          const lineNo = code.slice(0, i).split('\n').length;
+          // IN-PLACE: same line, no added newline → line count preserved.
+          out += '__opt_assert__((' + inner + '), ' + lineNo + ')';
+          i = close + 1;
+          continue;
+        }
+      }
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
 // ── Create a fresh kernel from a clean module ──
 async function createKernel(XEUS_CPP_BASE, waitForDeps = false) {
   const M = self.xeusModule;
@@ -342,10 +425,10 @@ self.onmessage = async (event) => {
       // one line too high in the editor — the arrows land on the wrong lines. A
       // comment is inert for the instrumenter and the kernel alike, and other
       // headers (string, iostream, ...) are left untouched.
-      const cleanedCode = rewriteStdPrint(code.replace(
+      const cleanedCode = rewriteAsserts(rewriteStdPrint(code.replace(
         /^([ \t]*)#[ \t]*include[ \t]*[<"][ \t]*format[ \t]*[>"].*$/gim,
         '$1// (format is provided by the kernel preamble)',
-      ));
+      )));
 
       // ── Instrument the user code (v2 with legacy fallback) ──
       // v2 = CST (tree-sitter) line reformat -> the UNCHANGED legacy
@@ -454,6 +537,10 @@ self.onmessage = async (event) => {
           '  std::streambuf* __opt_old_cin__ = std::cin.rdbuf(__opt_cin_ss__.rdbuf());\n' +
           '  if (setjmp(__opt_s__.cin_jmpbuf) == 0) {\n' +
           '    main();\n' +
+          '  } else if (__opt_s__.assert_fail) {\n' +
+          '    // a FAILED assert() longjmped back (not abort) — assert_fail,\n' +
+          '    // assert_line are already set by __opt_assert__; __opt_finalize__\n' +
+          '    // appends the final error step. Nothing to do here.\n' +
           '  } else {\n' +
           '    __opt_s__.cin_prompt = true;\n' +
           '  }\n' +

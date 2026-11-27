@@ -287,10 +287,21 @@ export abstract class AbstractBaseFrontend {
     outputDiv) {
     var vizCallback = (dataFromBackend) => {
       var trace = dataFromBackend.trace;
+      // An assert() failure is tagged event 'uncaught_exception' AND still
+      // carries a non-empty stack_to_render (the live call stack at the fault)
+      // — it is NOT a "killer" error. We WANT to visualize the full execution
+      // up to and including the failing assert (matching Python Tutor), so we
+      // let it through instead of bailing out to a plain error box. Only a
+      // genuine runtime/compile failure (last entry is uncaught_exception with
+      // no renderable stack, i.e. the abort path) is treated as a killer error.
+      var last = trace && trace.length ? trace[trace.length - 1] : null;
+      var isAssertFail = !!(last &&
+        last.event == 'uncaught_exception' &&
+        last.stack_to_render && last.stack_to_render.length > 0);
       // don't enter visualize mode if there are killer errors:
       if (!trace ||
         (trace.length == 0) ||
-        (trace[trace.length - 1].event == 'uncaught_exception')) {
+        (last && last.event == 'uncaught_exception' && !isAssertFail)) {
         this.handleUncaughtException(trace);
 
         if (trace.length == 1) {
@@ -305,6 +316,16 @@ export abstract class AbstractBaseFrontend {
         // fail-soft to prevent running off of the end of trace
         if (frontendOptionsObj.startingInstruction >= trace.length) {
           frontendOptionsObj.startingInstruction = 0;
+        }
+
+        // assert-failure: land the visualizer ON the failing assert (the first
+        // error step) so the student immediately sees the fault + the preserved
+        // call stack — matching Python Tutor, which lands on the error step
+        // (curInstr = first error). jumpToEnd makes the constructor jump to the
+        // first exception step instead of step 0.
+        if (isAssertFail) {
+          frontendOptionsObj.startingInstruction = 0; // let jumpToEnd drive it
+          frontendOptionsObj.jumpToEnd = true;
         }
 
         // success!

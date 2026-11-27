@@ -92,6 +92,16 @@ struct __opt_state__ {
                                 // exhausted the input (trace frozen; finalize
                                 // appends the raw_input marker)
   jmp_buf cin_jmpbuf;           // longjmp target (the worker's cin wrapper)
+  // assert() visualization: a FAILED assert() (rewritten by the worker to
+  // __opt_assert__((expr), L)) does NOT abort() the WASM kernel; it records
+  // the failure and longjmps back to the worker's setjmp wrapper around
+  // main(), so __opt_finalize__ runs normally, the trace up to the assert is
+  // preserved, and finalize appends one final error step at the assert line.
+  bool assert_fail = false;     // set by __opt_assert__ when the assert fails
+  int assert_line = 0;          // 1-based source line of the failed assert()
+  std::string last_step_json;   // last finalized step (set by
+                                 // __opt_trace_append__) - the call stack
+                                 // active when the assert fired
   // Call stack: each entry is {func_name, frame_id, line, locals_json, varnames}
   struct frame_info {
     std::string func_name;
@@ -109,6 +119,9 @@ struct __opt_state__ {
     globals_names.clear();
     cin_active = false;
     cin_prompt = false;
+    assert_fail = false;
+    assert_line = 0;
+    last_step_json.clear();
   }
   // Globals storage
   std::string globals_json = "{}";
@@ -131,6 +144,9 @@ __opt_state__& __opt_get_state__() {
 // cin.fail() check.)
 void __opt_trace_append__(const std::string& entry) {
   auto& st = __opt_get_state__();
+  // Remember the most recent finalized step (its stack_to_render holds the live
+  // call stack) so a failed assert can re-show the frames active when it fired.
+  st.last_step_json = entry;
   if (st.cin_prompt) return; // input exhausted — trace ends at the cin statement
   st.trace_output += (st.step > 0 ? ",\n" : "") + entry;
   st.step++;
@@ -782,6 +798,26 @@ void __opt_cin_read_done_quiet__() {
   // separate symbol so the instrumenter's intent is explicit in the output.)
 }
 
+// __opt_assert__: replacement for a failing assert(). The worker rewrites
+// `assert(expr)` to `__opt_assert__((expr), L)`. A FAILED <cassert> assert()
+// normally calls abort(), which kills the xeus-cpp WASM kernel; the trace is
+// only written by __opt_finalize__ (AFTER main() returns), so a failed assert
+// previously produced ZERO steps + "Compilation error (WASM aborted)".
+//
+// On failure __opt_assert__ does NOT abort: it records the failure line and
+// longjmps back to the worker's setjmp wrapper around main() (same jmp_buf as
+// the cin-prompt protocol). The wrapper falls through to __opt_finalize__,
+// which appends a final error step, so the full execution up to the assert is
+// preserved. On success it returns void; `assert(...);` stays a valid
+// expression-statement and execution continues unchanged.
+void __opt_assert__(bool cond, int line) {
+  auto& st = __opt_get_state__();
+  if (cond) return; // pass
+  st.assert_fail = true;
+  st.assert_line = line;
+  longjmp(st.cin_jmpbuf, 2); // worker's main() wrapper
+}
+
 // Record the source line that is about to execute and emit a plain-text crash
 // marker to stdout. Called by the per-line trace functions the instrumenter
 // inserts, so it runs ONLY at execution time (never during clang compilation),
@@ -1309,6 +1345,35 @@ std::string __opt_finalize__() {
            "\"prompt\":\"Enter input for cin:\","
            "\"globals\":{},\"ordered_globals\":[],"
            "\"stack_to_render\":[],\"heap\":{},\"stdout\":\"\"}";
+  }
+  if (st.assert_fail) {
+    // Re-show the call stack active when the assert fired: extract the
+    // last finalized step's "stack_to_render" (balanced [...]).
+    std::string stackStr = "[]";
+    const std::string sk = "stack_to_render";
+    size_t kp = st.last_step_json.find(sk);
+    if (kp != std::string::npos) {
+      size_t a = st.last_step_json.find('[', kp);
+      if (a != std::string::npos) {
+        int dp = 0; size_t z = a;
+        for (; z < st.last_step_json.size(); z++) {
+          char ch = st.last_step_json[z];
+          if (ch == '[') dp++;
+          else if (ch == ']') { dp--; if (dp == 0) { z++; break; } }
+        }
+        if (z < st.last_step_json.size()) stackStr = st.last_step_json.substr(a, z - a);
+      }
+    }
+    int al = st.assert_line > 0 ? st.assert_line : 1;
+    if (st.step > 0) out += ",\n";
+    out += "{\"line\":" + std::to_string(al) +
+           ",\"event\":\"uncaught_exception\",\"func_name\":\"main\"" +
+           ",\"globals\":" + st.globals_json +
+           ",\"ordered_globals\":[]" +
+           ",\"stack_to_render\":" + stackStr +
+           ",\"heap\":{},\"stdout\":\"\"" +
+           ",\"exception_msg\":\"Assertion failed at line " + std::to_string(al) +
+           ". Execution stopped at this statement.\"}";
   }
   out += "]}";
   return out;
