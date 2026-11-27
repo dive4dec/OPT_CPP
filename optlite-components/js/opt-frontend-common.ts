@@ -286,18 +286,25 @@ export abstract class AbstractBaseFrontend {
     backendOptionsObj, frontendOptionsObj,
     outputDiv) {
     var vizCallback = (dataFromBackend) => {
-      var trace = dataFromBackend.trace;
-      // An assert() failure is tagged event 'uncaught_exception' AND still
-      // carries a non-empty stack_to_render (the live call stack at the fault)
-      // — it is NOT a "killer" error. We WANT to visualize the full execution
-      // up to and including the failing assert (matching Python Tutor), so we
-      // let it through instead of bailing out to a plain error box. Only a
-      // genuine runtime/compile failure (last entry is uncaught_exception with
-      // no renderable stack, i.e. the abort path) is treated as a killer error.
-      var last = trace && trace.length ? trace[trace.length - 1] : null;
-      var isAssertFail = !!(last &&
-        last.event == 'uncaught_exception' &&
-        last.stack_to_render && last.stack_to_render.length > 0);
+    var trace = dataFromBackend.trace;
+    // An assert() failure is tagged event 'uncaught_exception' AND carries an
+    // explicit `assert_failure: true` flag (set by __opt_assert__ in
+    // opt_trace.h — the ONLY place that flag is emitted). It still carries a
+    // non-empty stack_to_render (the live call stack at the fault) and is NOT
+    // a "killer" error. We WANT to visualize the full execution up to and
+    // including the failing assert (matching Python Tutor), so we let it
+    // through instead of bailing out to a plain error box.
+    //
+    // CRITICAL: we must gate on `assert_failure`, NOT on
+    // `stack_to_render.length > 0`. A COMPILE ERROR is ALSO represented as a
+    // single uncaught_exception entry with a non-empty stack_to_render (one
+    // fake main frame), so a stack-length check would misclassify every
+    // compile error as an assert and route it into the visualizer, which then
+    // crashes on the fake frame ("Cannot read properties of undefined").
+    var last = trace && trace.length ? trace[trace.length - 1] : null;
+    var isAssertFail = !!(last &&
+      last.event == 'uncaught_exception' &&
+      last.assert_failure === true);
       // don't enter visualize mode if there are killer errors:
       if (!trace ||
         (trace.length == 0) ||

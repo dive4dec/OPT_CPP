@@ -1367,7 +1367,7 @@ std::string __opt_finalize__() {
     int al = st.assert_line > 0 ? st.assert_line : 1;
     if (st.step > 0) out += ",\n";
     out += "{\"line\":" + std::to_string(al) +
-           ",\"event\":\"uncaught_exception\",\"func_name\":\"main\"" +
+           ",\"event\":\"uncaught_exception\",\"func_name\":\"main\",\"assert_failure\":true" +
            ",\"globals\":" + st.globals_json +
            ",\"ordered_globals\":[]" +
            ",\"stack_to_render\":" + stackStr +
